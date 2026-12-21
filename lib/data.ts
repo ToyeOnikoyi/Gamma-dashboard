@@ -1,0 +1,88 @@
+import type { Contract } from './gamma';
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36';
+
+async function fetchCboe(symbol: string): Promise<{ spot: number; contracts: Contract[]; source: string }> {
+  const res = await fetch(`https://cdn.cboe.com/api/global/delayed_quotes/options/${symbol}.json`, {
+    headers: { 'User-Agent': UA, Accept: 'application/json' }, next: { revalidate: 60 },
+  });
+  if (!res.ok) throw new Error(`CBOE ${res.status}`);
+  const j: any = await res.json();
+  const d = j.data;
+  const contracts: Contract[] = [];
+  for (const o of d.options || []) {
+    const m = /^([A-Z]+)(\d{6})([CP])(\d{8})$/.exec(o.option || '');
+    if (!m) continue;
+    const [, , ymd, cp, strikeRaw] = m;
+    const expiry = Date.UTC(2000 + +ymd.slice(0, 2), +ymd.slice(2, 4) - 1, +ymd.slice(4, 6), 21) / 1000;
+    contracts.push({
+      strike: +strikeRaw / 1000, type: cp === 'C' ? 'call' : 'put', expiry,
+      oi: o.open_interest || 0, volume: o.volume || 0, iv: o.iv || 0,
+      bid: o.bid || 0, ask: o.ask || 0, last: o.last_trade_price || 0,
+    });
+  }
+  if (!contracts.length) throw new Error('CBOE empty chain');
+  return { spot: d.current_price, contracts, source: 'CBOE delayed quotes (about 15 min delayed)' };
+}
+
+async function fetchYahoo(symbol: string): Promise<{ spot: number; contracts: Contract[]; source: string }> {
+  // Yahoo needs a cookie + crumb for the options endpoint.
+  const fc = await fetch('https://fc.yahoo.com', { headers: { 'User-Agent': UA }, redirect: 'manual' }).catch(() => null);
+  const cookie = (fc?.headers.get('set-cookie') || '').split(';')[0];
+  const crumbRes = await fetch('https://query1.finance.yahoo.com/v1/test/getcrumb', { headers: { 'User-Agent': UA, Cookie: cookie } });
+  const crumb = (await crumbRes.text()).trim();
+  const headers = { 'User-Agent': UA, Cookie: cookie };
+  const base = `https://query2.finance.yahoo.com/v7/finance/options/${symbol}?crumb=${encodeURIComponent(crumb)}`;
+  const first: any = await (await fetch(base, { headers, next: { revalidate: 60 } })).json();
+  const result = first?.optionChain?.result?.[0];
+  if (!result) throw new Error('Yahoo options unavailable');
+  const spot = result.quote.regularMarketPrice;
+  const now = Date.now() / 1000;
+  // Nearest 6 expiries (covers 0DTE through roughly 2 weeks for SPY)
+  const expiries: number[] = (result.expirationDates || []).filter((e: number) => e > now - 86400).slice(0, 6);
+  const contracts: Contract[] = [];
+  const addChain = (chain: any) => {
+    for (const [type, arr] of [['call', chain.calls], ['put', chain.puts]] as const) {
+      for (const o of arr || []) contracts.push({
+        strike: o.strike, type, expiry: o.expiration, oi: o.openInterest || 0,
+        volume: o.volume || 0, iv: o.impliedVolatility || 0, bid: o.bid || 0, ask: o.ask || 0, last: o.lastPrice || 0,
+      });
+    }
+  };
+  addChain(result.options[0]);
+  for (const e of expiries.slice(1)) {
+    try {
+      const j: any = await (await fetch(`${base}&date=${e}`, { headers, next: { revalidate: 60 } })).json();
+      const ch = j?.optionChain?.result?.[0]?.options?.[0];
+      if (ch) addChain(ch);
+    } catch { /* skip expiry */ }
+  }
+  if (!contracts.length) throw new Error('Yahoo empty chain');
+  return { spot, contracts, source: 'Yahoo Finance options chain (delayed, greeks computed here)' };
+}
+
+export async function fetchChain(symbol = 'SPY') {
+  try { return await fetchCboe(symbol); }
+  catch { return await fetchYahoo(symbol); }
+}
+
+export async function fetchCandles(symbol = 'SPY') {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=1m&range=1d&includePrePost=false`;
+  const j: any = await (await fetch(url, { headers: { 'User-Agent': UA }, next: { revalidate: 60 } })).json();
+  const r = j?.chart?.result?.[0];
+  if (!r) return null;
+  const ts: number[] = r.timestamp || [];
+  const q = r.indicators.quote[0];
+  const candles = ts.map((t, i) => ({ t, o: q.open[i], h: q.high[i], l: q.low[i], c: q.close[i], v: q.volume[i] || 0 }))
+    .filter(c => c.c != null);
+  return { candles, prevClose: r.meta.chartPreviousClose, spot: r.meta.regularMarketPrice };
+}
+export function ema(values: number[], period: number) {
+  const k = 2 / (period + 1); let e = values[0];
+  for (let i = 1; i < values.length; i++) e = values[i] * k + e * (1 - k);
+  return e;
+}
+export function vwap(candles: { h: number; l: number; c: number; v: number }[]) {
+  let pv = 0, vol = 0;
+  for (const c of candles) { const tp = (c.h + c.l + c.c) / 3; pv += tp * c.v; vol += c.v; }
+  return vol ? pv / vol : null;
+}
